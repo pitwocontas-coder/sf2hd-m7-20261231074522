@@ -1,0 +1,100 @@
+name: SF2HD com sf2m7
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Baixar base e aplicar alteracoes
+        shell: pwsh
+        run: |
+          git clone --filter=blob:none https://github.com/fightcadeorg/fightcade-fbneo base
+          git -C base checkout b986cb7f2a4910aeee9d3da00ed69474d3e1e3c4
+          Expand-Archive fbneo.zip z
+          Copy-Item z/fbneo/cambios/archivos/* base -Recurse -Force
+      - name: Liberar o hack
+        working-directory: base
+        shell: python
+        run: |
+          import re,glob
+          n=0
+          for f in glob.glob('src/sf2hd/**/*.*',recursive=True)+['src/burner/gami.cpp']:
+              s=open(f,'rb').read()
+              s,k=re.subn(rb'strcmp\((BurnDrvGetTextA\(DRV_NAME\)|driver),\s*"sf2ce"\)',
+                  lambda m:b'(strcmp(%s,"sf2ce")&&strcmp(%s,"sf2amf3"))'%(m[1],m[1]),s)
+              if k: open(f,'wb').write(s); n+=k
+          p='src/burn/drv/capcom/d_cps1.cpp'
+          s=open(p,'rb').read()
+          a=s.index(b'Sf2amf3RomDesc[]'); b=s.index(b'STD_ROM_PICK(Sf2amf3)',a)
+          block,k=re.subn(rb'\t\{ "(6|8|9|10)\.amf".*\n',b'',s[a:b])
+          open(p,'wb').write(s[:a]+block+s[b:])
+          print(n,k); assert n==11 and k==4
+          # sf2amf3 desenha sprites em ordem invertida: o HD recebe a lista ja desinvertida
+          p='src/burn/drv/capcom/cps_obj.cpp'
+          s=open(p,'rb').read().replace(b'\r\n',b'\n')
+          def sub(old,new,c=1):
+              global s
+              assert s.count(old)==c,(old,s.count(old))
+              s=s.replace(old,new)
+          sub(b' || CpsDrawSpritesInReverse || ObjMem == NULL',b' || ObjMem == NULL',2)
+          sub(b'INT32 Sf2hdCps1ObjList(const',b'''static void Sf2hdFlip(UINT16* pDest, const UINT16* pSrc, INT32 n)
+          {
+              for (INT32 i = 0; i < n; i++) memcpy(pDest + (i << 2), pSrc + ((n - 1 - i) << 2), 8);
+          }
+
+          INT32 Sf2hdCps1ObjList(const''')
+          sub(b'*ppList = (const UINT16*)pof->Obj;\n',b'''*ppList = (const UINT16*)pof->Obj;
+              if (CpsDrawSpritesInReverse) {
+                  static UINT16 Flip[0x100 * 4];
+                  if (pof->nCount > 0x100) return 1;
+                  Sf2hdFlip(Flip, (const UINT16*)pof->Obj, pof->nCount);
+                  *ppList = Flip;
+              }
+          ''')
+          sub(b'memcpy(pDest, pof->Obj, pof->nCount << 3);',b'''if (CpsDrawSpritesInReverse) Sf2hdFlip(pDest, (const UINT16*)pof->Obj, pof->nCount);
+                  else memcpy(pDest, pof->Obj, pof->nCount << 3);''')
+          sub(b'nCount++;\n\t}\n\t*pnCount = nCount;',b'''nCount++;
+              }
+              if (CpsDrawSpritesInReverse) {
+                  UINT16 Tmp[0x100 * 4];
+                  memcpy(Tmp, pDest, nCount << 3);
+                  Sf2hdFlip(pDest, Tmp, nCount);
+              }
+              *pnCount = nCount;''')
+          sub(b'((UINT16*)pof->Obj) + (i << 2);',b'((UINT16*)pof->Obj) + ((CpsDrawSpritesInReverse ? pof->nCount - 1 - i : i) << 2);')
+          open(p,'wb').write(s)
+          p='src/sf2hd/sf2hd_session.h'
+          s=open(p,'rb').read()
+          sub(b'if(lc.find(" sf2ce")!=std::string::npos)',b'if(lc.find(" sf2ce")!=std::string::npos || lc.find(" sf2amf3")!=std::string::npos)')
+          open(p,'wb').write(s)
+      - uses: microsoft/setup-msbuild@v2
+      - uses: ilammy/setup-nasm@v1
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Gerar arquivos
+        shell: cmd
+        working-directory: base/projectfiles/visualstudio-2015
+        run: |
+          call run_scripts.bat
+          cd /d "%GITHUB_WORKSPACE%\base\projectfiles\visualstudio-2015"
+          cl /nologo ..\..\src\burn\drv\capcom\ctv_make.cpp || exit /b 1
+          ctv_make.exe > generated\ctv.h || exit /b 1
+          cl /nologo ..\..\src\burn\drv\pgm\pgm_sprite_create.cpp || exit /b 1
+          pgm_sprite_create.exe > generated\pgm_sprite.h || exit /b 1
+          cl /nologo /DINLINE="__inline static" ..\..\src\cpu\m68k\m68kmake.c || exit /b 1
+          m68kmake.exe generated/ ..\..\src\cpu\m68k\m68k_in.c || exit /b 1
+          cd ..\..\src\dep\scripts
+          cl /nologo build_details.cpp || exit /b 1
+          build_details.exe > ..\..\..\projectfiles\visualstudio-2015\generated\build_details.h || exit /b 1
+      - name: Compilar
+        shell: pwsh
+        run: |
+          nuget install Microsoft.DXSDK.D3DX -OutputDirectory pkg -ExcludeVersion
+          $r = "$PWD/pkg/Microsoft.DXSDK.D3DX/build/native"
+          cd base
+          msbuild projectfiles/visualstudio-2015/fbneo_vs2015.sln /m /p:Configuration=Release /p:Platform=x86 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 "/p:ForceImportAfterCppTargets=$PWD/sf2hd-build-overrides.props" "/p:Sf2hdD3dxRoot=$r"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulador
+          path: base/build/*.exe
